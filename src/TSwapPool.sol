@@ -16,6 +16,7 @@ pragma solidity 0.8.20;
 
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ERC20, IERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {console2} from "forge-std/Test.sol";
 
 contract TSwapPool is ERC20 {
     error TSwapPool__DeadlineHasPassed(uint64 deadline);
@@ -59,6 +60,7 @@ contract TSwapPool is ERC20 {
         uint256 wethWithdrawn,
         uint256 poolTokensWithdrawn
     );
+    //@audit-info: Index event params optionally, but it can be helpful for testing and analytics. Worth noting in NatSpec.
     event Swap(
         address indexed swapper,
         IERC20 tokenIn,
@@ -87,6 +89,7 @@ contract TSwapPool is ERC20 {
     /*//////////////////////////////////////////////////////////////
                                FUNCTIONS
     //////////////////////////////////////////////////////////////*/
+    //@audit-info: Zero address check for pool token and weth token in constructor. Add require statements to check that pool token and weth token addresses are not zero.
     constructor(
         address poolToken,
         address wethToken,
@@ -107,13 +110,16 @@ contract TSwapPool is ERC20 {
     /// @param wethToDeposit Amount of WETH the user is going to deposit
     /// @param minimumLiquidityTokensToMint We derive the amount of liquidity tokens to mint from the amount of WETH the
     /// user is going to deposit, but set a minimum so they know approx what they will accept
-    /// @param maximumPoolTokensToDeposit The maximum amount of pool tokens the user is willing to deposit, again it's
+    /// @param maximumPoolTokensToDeposit The maximum> amount of pool tokens the user is willing to deposit, again it's
     /// derived from the amount of WETH the user is going to deposit
     /// @param deadline The deadline for the transaction to be completed by
     function deposit(
         uint256 wethToDeposit,
         uint256 minimumLiquidityTokensToMint,
         uint256 maximumPoolTokensToDeposit,
+        //audit-high: high, the deadline is always ignored
+        //IMPACT: The deadline parameter is currently not being used in the function, which means that there is no time limit for when the transaction can be completed. This could potentially lead to issues if the user expects the transaction to be completed within a certain timeframe, but it is delayed for some reason (e.g. network congestion). It could also lead to issues if the user tries to front-run their own transaction by submitting multiple transactions with different deadlines.
+        // Likelihood: HIGH a use who expects a deposit to fail, will go through. Severe disruption of functionality.
         uint64 deadline
     )
         external
@@ -121,6 +127,7 @@ contract TSwapPool is ERC20 {
         returns (uint256 liquidityTokensToMint)
     {
         if (wethToDeposit < MINIMUM_WETH_LIQUIDITY) {
+            //@audit-info: MINIMUM_WETH_LIQUIDITY is a constant therefore we know exactly what the minimum is always, so no point of emitting it in the event.
             revert TSwapPool__WethDepositAmountTooLow(
                 MINIMUM_WETH_LIQUIDITY,
                 wethToDeposit
@@ -128,6 +135,7 @@ contract TSwapPool is ERC20 {
         }
         if (totalLiquidityTokenSupply() > 0) {
             uint256 wethReserves = i_wethToken.balanceOf(address(this));
+            //@audit-info: Unused parameter, costs gas for no reason. Remove deadline parameter or implement functionality that uses it.
             uint256 poolTokenReserves = i_poolToken.balanceOf(address(this));
             // Our invariant says weth, poolTokens, and liquidity tokens must always have the same ratio after the
             // initial deposit
@@ -149,6 +157,10 @@ contract TSwapPool is ERC20 {
             uint256 poolTokensToDeposit = getPoolTokensToDepositBasedOnWeth(
                 wethToDeposit
             );
+
+            //if we calculate too many pool tokens to deposit based on the wethToDeposit, then we revert.
+            // deposit 10 WETH,
+            // poolTokensToDeposit = 1_000_000 revert, because they only wanted to deposit a maximum of 100 pool tokens
             if (maximumPoolTokensToDeposit < poolTokensToDeposit) {
                 revert TSwapPool__MaxPoolTokenDepositTooHigh(
                     maximumPoolTokensToDeposit,
@@ -157,9 +169,11 @@ contract TSwapPool is ERC20 {
             }
 
             // We do the same thing for liquidity tokens. Similar math.
+            // 10 WETH  *  100 LP  / 100 WETH -> 10 LP minted
             liquidityTokensToMint =
                 (wethToDeposit * totalLiquidityTokenSupply()) /
                 wethReserves;
+            // if liquidityTokensToMint is too low based on the minimumLiquidityTokensToMint parameter, then we revert
             if (liquidityTokensToMint < minimumLiquidityTokensToMint) {
                 revert TSwapPool__MinLiquidityTokensToMintTooLow(
                     minimumLiquidityTokensToMint,
@@ -179,6 +193,8 @@ contract TSwapPool is ERC20 {
                 maximumPoolTokensToDeposit,
                 wethToDeposit
             );
+            //audit-info not a state variable, does not violate checks effects interactions pattern, just a return variable that we need to set before the function ends. No reason to set it as a state variable.
+            //Better place it above the if statement
             liquidityTokensToMint = wethToDeposit;
         }
     }
@@ -193,9 +209,13 @@ contract TSwapPool is ERC20 {
         uint256 liquidityTokensToMint
     ) private {
         _mint(msg.sender, liquidityTokensToMint);
+        //@audit-low: This event is emitting the parameters data in the wrong order, wethtoDeposit should be first.
+        //IMPACT: Low the protocol is emitting the wrong data, but it's not a critical issue. It could cause confusion for users and developers who are looking at the events, but it doesn't affect the functionality of the protocol.
+        //LIKELYHOOD: High - always the case
         emit LiquidityAdded(msg.sender, poolTokensToDeposit, wethToDeposit);
 
         // Interactions
+        // follows checks-effect-interactions pattern, and we have already checked that the user has sent enough weth and pool tokens in the addLiquidity function, so we can just do the transfers here without worrying about reentrancy
         i_wethToken.safeTransferFrom(msg.sender, address(this), wethToDeposit);
         i_poolToken.safeTransferFrom(
             msg.sender,
@@ -222,6 +242,9 @@ contract TSwapPool is ERC20 {
         revertIfZero(minPoolTokensToWithdraw)
     {
         // We do the same math as above
+        // 100 LP tokens  -> 10  = 10%
+        // 10% WETH
+        //10% if pool tokens
         uint256 wethToWithdraw = (liquidityTokensToBurn *
             i_wethToken.balanceOf(address(this))) / totalLiquidityTokenSupply();
         uint256 poolTokensToWithdraw = (liquidityTokensToBurn *
@@ -273,6 +296,7 @@ contract TSwapPool is ERC20 {
         // totalPoolTokensOfPool) + (wethToDeposit * poolTokensToDeposit) = k
         // (totalWethOfPool * totalPoolTokensOfPool) + (wethToDeposit * totalPoolTokensOfPool) = k - (totalWethOfPool *
         // poolTokensToDeposit) - (wethToDeposit * poolTokensToDeposit)
+        //@audit-info: Magic Numbers
         uint256 inputAmountMinusFee = inputAmount * 997;
         uint256 numerator = inputAmountMinusFee * outputReserves;
         uint256 denominator = (inputReserves * 1000) + inputAmountMinusFee;
@@ -290,11 +314,15 @@ contract TSwapPool is ERC20 {
         revertIfZero(outputReserves)
         returns (uint256 inputAmount)
     {
+        //@audit-info: Magic Numbers
+        //@audit-high: Wrong multiplication base 10000 should be 1000, otherwise the fee is 0.3% instead of 0.03%. IMPACT: High - the protocol is charging a much higher fee than intended, which could lead to loss of users and volume. LIKELIHOOD: High - it's currently the case.
         return
             ((inputReserves * outputAmount) * 10000) /
             ((outputReserves - outputAmount) * 997);
     }
 
+    //@audit-info: mark as external
+    //@audit-info: missing NatSpec, add NatSpec to this function
     function swapExactInput(
         IERC20 inputToken,
         uint256 inputAmount,
@@ -305,7 +333,12 @@ contract TSwapPool is ERC20 {
         public
         revertIfZero(inputAmount)
         revertIfDeadlinePassed(deadline)
-        returns (uint256 output)
+        returns (
+            //@audit-low:
+            //IMPACT: Low - protocol is giving the wrong return
+            //LIKELYHOOD: High - always the case
+            uint256 output
+        )
     {
         uint256 inputReserves = inputToken.balanceOf(address(this));
         uint256 outputReserves = outputToken.balanceOf(address(this));
@@ -333,6 +366,7 @@ contract TSwapPool is ERC20 {
      * @param inputToken ERC20 token to pull from caller
      * @param outputToken ERC20 token to send to caller
      * @param outputAmount The exact amount of tokens to send to caller
+     * @audit: missing deadline param in Nat-Spec, but it's in the function signature. Add to NatSpec.
      */
     function swapExactOutput(
         IERC20 inputToken,
@@ -354,6 +388,13 @@ contract TSwapPool is ERC20 {
             outputReserves
         );
 
+        //No slippage protection issue!!
+        // I want 10 WETH and my input is dai
+        //send the transaction , but the pool gets a massive transaction that changes the price right before mine, and now I need 100 DAI instead of 10 DAI to get 10 WETH, but I only wanted to spend 20 DAI, so I want the transaction to revert, but it doesn't because I didn't set a max input amount that I'm willing to spend. So now I'm spending 100 DAI when I only wanted to spend 20 DAI.
+        //@audit-high: We need a max input amount parameter to prevent this, and we can calculate the max input amount based on the output amount and the current reserves, and then if the actual input amount is greater than the max input amount, we revert.
+        //IMPACT: High - without this, users are vulnerable to front-running attacks that can cause them to spend much more than they intended. LIKELIHOOD: High - it's currently the case.
+        //LIKELYHOOD: Medium - it requires an attacker to have a bot that can front-run transactions, but such bots are common in the ecosystem.
+
         _swap(inputToken, inputAmount, outputToken, outputAmount);
     }
 
@@ -364,8 +405,16 @@ contract TSwapPool is ERC20 {
      */
     function sellPoolTokens(
         uint256 poolTokenAmount
-    ) external returns (uint256 wethAmount) {
+    )
+        external
+        returns (
+            //@audit-info: Unused return parameter, this function does not return anything, but it's in the function signature. Remove from function signature or implement functionality that returns the amount of WETH received by caller.
+            uint256 wethAmount
+        )
+    {
         return
+            //@audit-high: poolTokenAmount parameter should be wethTokenAmount
+            //use swapExactInput instead of swapExactOutput, because we want to specify how many pool tokens we want to sell, and then figure out how much WETH we will receive based on the current price, and then execute the swap. With swapExactOutput, we are specifying how much WETH we want to receive, and then figuring out how many pool tokens we need to sell to get that amount of WETH, which is not what we want in this case.
             swapExactOutput(
                 i_poolToken,
                 i_wethToken,
@@ -396,6 +445,7 @@ contract TSwapPool is ERC20 {
             revert TSwapPool__InvalidToken();
         }
 
+        //@audit: Breaks protocl invariant i.e. x * y = k, but is this a problem? It is an intentional design choice to incentivize trading on the platform, and it doesn't allow for any exploits that I can see. Worth noting in the NatSpec though.
         swap_count++;
         if (swap_count >= SWAP_COUNT_MAX) {
             swap_count = 0;
@@ -411,6 +461,9 @@ contract TSwapPool is ERC20 {
 
         inputToken.safeTransferFrom(msg.sender, address(this), inputAmount);
         outputToken.safeTransfer(msg.sender, outputAmount);
+
+        //invariant into the code
+        //require(x  * y = k);
     }
 
     function _isUnknown(IERC20 token) private view returns (bool) {
@@ -432,6 +485,7 @@ contract TSwapPool is ERC20 {
     }
 
     /// @notice a more verbose way of getting the total supply of liquidity tokens
+    //@audit-low: This should be external not public
     function totalLiquidityTokenSupply() public view returns (uint256) {
         return totalSupply();
     }
@@ -451,6 +505,7 @@ contract TSwapPool is ERC20 {
     function getPriceOfOneWethInPoolTokens() external view returns (uint256) {
         return
             getOutputAmountBasedOnInput(
+                //@audit-info: Magic Numbers
                 1e18,
                 i_wethToken.balanceOf(address(this)),
                 i_poolToken.balanceOf(address(this))
@@ -460,6 +515,7 @@ contract TSwapPool is ERC20 {
     function getPriceOfOnePoolTokenInWeth() external view returns (uint256) {
         return
             getOutputAmountBasedOnInput(
+                //@audit-info: Magic Numbers
                 1e18,
                 i_poolToken.balanceOf(address(this)),
                 i_wethToken.balanceOf(address(this))
